@@ -22,6 +22,8 @@ var fadvise = unix.Fadvise
 // *os.File.ReadAt (pread), meeting Stream's concurrent random-access
 // contract. Nothing is unpacked.
 type tarFileStream struct {
+	metadataDetached bool
+	metadataClosed   bool
 	sparse.Source
 	f            *os.File
 	physicalSize int64
@@ -95,11 +97,15 @@ func (s *tarFileStream) PayloadCommitment() (uint64, [32]byte, bool) {
 	return provider.PayloadCommitment()
 }
 func (s *tarFileStream) Close() error {
+	s.metadataClosed = true
 	if s.sourceCloser != nil {
 		if err := s.sourceCloser.Close(); err != nil {
 			_ = s.f.Close()
 			return err
 		}
+	}
+	if s.metadataDetached {
+		return nil
 	}
 	return s.f.Close()
 }

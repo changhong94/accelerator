@@ -136,3 +136,21 @@ func privateDir(t *testing.T) string {
 	}
 	return d
 }
+
+func TestRecentMappingRequiresAllBytesAndKeepsBudget(t *testing.T) {
+	c := testCache(t, privateDir(t), 8192, 8192)
+	original := bytes.Repeat([]byte{7}, 8192)
+	mapped := c.share(original)
+	for _, offset := range []int{0, 4096, 8191} {
+		changed := bytes.Clone(original)
+		changed[offset] ^= 1
+		got := c.share(changed)
+		if !bytes.Equal(got, changed) || &got[0] == &mapped[0] {
+			t.Fatal("accepted unequal metadata", offset)
+		}
+	}
+	got := c.share(bytes.Clone(original))
+	if &got[0] != &mapped[0] || c.used != 8192 || len(c.mapped) != 1 {
+		t.Fatal("duplicate mapping or changed budget")
+	}
+}

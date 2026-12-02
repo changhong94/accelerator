@@ -26,6 +26,7 @@ type cache struct {
 	dir                    string
 	limit, diskLimit, used int
 	mapped                 map[string][]byte
+	recent                 []byte // aliases an existing charged mapping; no extra backing storage
 }
 
 func newCache(dir string, limit, diskLimit int) *cache {
@@ -52,10 +53,19 @@ func (c *cache) share(b []byte) []byte {
 	if c.dir == "" || len(b) < 4096 || len(b) > c.limit {
 		return b
 	}
+	// The caller still reads and authenticates the source. Exact comparison
+	// against an already admitted mapping avoids rehashing identical metadata.
+	c.mu.Lock()
+	recent := c.recent
+	c.mu.Unlock()
+	if len(recent) == len(b) && bytes.Equal(recent, b) {
+		return recent
+	}
 	key := fmt.Sprintf("%x.idx", sha256.Sum256(b))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if mapped := c.mapped[key]; mapped != nil {
+		c.recent = mapped
 		return mapped
 	}
 	charge := (len(b) + os.Getpagesize() - 1) / os.Getpagesize() * os.Getpagesize()
@@ -101,6 +111,7 @@ func (c *cache) share(b []byte) []byte {
 		c.mapped = make(map[string][]byte)
 	}
 	c.mapped[key] = mapped
+	c.recent = mapped
 	c.used += charge
 	return mapped
 }
