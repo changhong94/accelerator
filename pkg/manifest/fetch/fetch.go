@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/cache"
@@ -83,13 +84,22 @@ var errInvalidRun = readerr.Mark(errors.New("fetch: invalid run"), false)
 
 // manifestStream is the single-manifest implementation (Stream + Prefetcher).
 type manifestStream struct {
-	m              *codec.Manifest
-	onDemandGetter cache.Getter
-	prefetchGetter cache.Getter
-	decryptor      crypto.Decryptor
-	verifyContent  bool
-	keys           [][32]byte // decrypted per-chunk keys, parallel to m.Entries
-	chunkCache     *decryptedChunkCache
+	sourceFlights   map[uint64]*sourceFlight
+	prefillDemanded map[uint64]bool
+	prefillStarted  bool
+	prefillExpired  bool
+	prefillMu       sync.Mutex
+	prefillExpiry   *time.Timer
+	prefillReady    bool
+	prefillClosed   bool
+	prefilled       map[uint64]cache.Blob
+	m               *codec.Manifest
+	onDemandGetter  cache.Getter
+	prefetchGetter  cache.Getter
+	decryptor       crypto.Decryptor
+	verifyContent   bool
+	keys            [][32]byte // decrypted per-chunk keys, parallel to m.Entries
+	chunkCache      *decryptedChunkCache
 	// Tests may replace this metadata-only lookup to verify a Run reuses its
 	// captured index. Production leaves it nil for the direct codec fast path.
 	chunkIndexLookup func([]codec.ChunkEntry, uint64) int
@@ -135,6 +145,16 @@ func newManifestStreamWithOptions(
 
 func (s *manifestStream) Size() uint64 { return s.m.ImageSize }
 func (s *manifestStream) Close() error {
+	s.prefillMu.Lock()
+	for _, b := range s.prefilled {
+		b.Release()
+	}
+	s.prefilled = nil
+	s.prefillClosed = true
+	if s.prefillExpiry != nil {
+		s.prefillExpiry.Stop()
+	}
+	s.prefillMu.Unlock()
 	s.chunkCache.close()
 	return nil
 }
@@ -265,6 +285,26 @@ const (
 // transferred to the caller, which must Release it exactly once. Every Blob
 // returned on an error or non-hit path is released here.
 func (s *manifestStream) loadChunkAt(ctx context.Context, chunkIdx uint64, kind loadKind) (cache.Blob, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.prefillMu.Lock()
+	if s.prefillDemanded != nil {
+		s.prefillDemanded[chunkIdx] = true
+	}
+	b := s.prefilled[chunkIdx]
+	delete(s.prefilled, chunkIdx)
+	coalesce := s.prefillStarted
+	s.prefillMu.Unlock()
+	if b != nil {
+		return b, nil
+	}
+	if coalesce {
+		return s.loadSourceCoalesced(ctx, chunkIdx, kind)
+	}
+	return s.loadChunkRaw(ctx, chunkIdx, kind)
+}
+func (s *manifestStream) loadChunkRaw(ctx context.Context, chunkIdx uint64, kind loadKind) (cache.Blob, error) {
 	if chunkIdx >= uint64(len(s.m.Entries)) {
 		return nil, readerr.Mark(fmt.Errorf("fetch: chunk index %d out of range", chunkIdx), false)
 	}
@@ -284,7 +324,9 @@ func (s *manifestStream) loadChunkAt(ctx context.Context, chunkIdx uint64, kind 
 	if getter == nil {
 		return nil, readerr.Mark(fmt.Errorf("fetch: chunk %d: cache getter is nil", chunkIdx), false)
 	}
+	traceRemoteChunk("source_get", s, chunkIdx, e, e.Offset, int(e.Size))
 	result, blob, err := getter.Get(ctx, store.PartitionChunk, store.ContentKey(e.CiphertextHash))
+	traceRemoteChunk("source_done", s, chunkIdx, e, e.Offset, int(e.Size))
 	if err != nil {
 		if blob != nil {
 			blob.Release()
@@ -385,12 +427,30 @@ func (s *manifestStream) readChunkDirect(
 		got = time.Now()
 	}
 	ciphertext := blob.Bytes()
+	// Decode only into the caller-owned unpublished buffer. Both operations
+	// must join before returning any plaintext or releasing the immutable blob.
+	// No additional plaintext buffer or cache is retained.
+	if s.verifyContent && !sourceBlobVerified(blob, e.CiphertextHash) && len(ciphertext) >= 64<<10 && offset == e.Offset && uint64(len(buf)) == uint64(e.Size) {
+		verifiedHash := make(chan [32]byte, 1)
+		go func() { verifiedHash <- sha256.Sum256(ciphertext) }()
+		decodeErr := s.decryptor.DecryptChunkTo(ctx, s.keys[chunkIdx], ciphertext, buf)
+		actualHash := <-verifiedHash
+		if actualHash != e.CiphertextHash {
+			clear(buf)
+			return 0, readerr.Mark(fmt.Errorf("chunk %d: ciphertext hash mismatch (corrupt or tampered store/cache)", chunkIdx), false)
+		}
+		if decodeErr != nil {
+			clear(buf)
+			return 0, fmt.Errorf("chunk %d: decrypt: %w", chunkIdx, decodeErr)
+		}
+		return len(buf), nil
+	}
 	// The content key is SHA256(ciphertext) and is authenticated by the key
 	// table's AAD, so verifying the returned bytes against it rejects a corrupt
 	// or tampered chunk before the unauthenticated AES-CTR decrypt would turn
 	// attacker-chosen ciphertext into attacker-chosen plaintext. Hash the bytes
 	// as received and keep the borrowed Blob bytes immutable throughout decode.
-	if s.verifyContent && sha256.Sum256(ciphertext) != e.CiphertextHash {
+	if s.verifyContent && !sourceBlobVerified(blob, e.CiphertextHash) && sha256.Sum256(ciphertext) != e.CiphertextHash {
 		return 0, readerr.Mark(fmt.Errorf("chunk %d: ciphertext hash mismatch (corrupt or tampered store/cache)", chunkIdx), false)
 	}
 	if remoteFaultTrace {
@@ -434,7 +494,7 @@ func (s *manifestStream) loadOwnedPlainChunk(ctx context.Context, chunkIdx uint6
 		got = time.Now()
 	}
 	ciphertext := blob.Bytes()
-	if s.verifyContent && sha256.Sum256(ciphertext) != e.CiphertextHash {
+	if s.verifyContent && !sourceBlobVerified(blob, e.CiphertextHash) && sha256.Sum256(ciphertext) != e.CiphertextHash {
 		blob.Release()
 		return nil, readerr.Mark(fmt.Errorf("chunk %d: ciphertext hash mismatch (corrupt or tampered store/cache)", chunkIdx), false)
 	}

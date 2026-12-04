@@ -7,11 +7,11 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -172,12 +172,22 @@ func (c *Client) Get(ctx context.Context, partition store.Partition, key store.C
 	if err != nil {
 		return false, nil, readerr.Mark(err, false)
 	}
-	stream, err := c.pickStub().Get(ctx, &pb.GetRequest{Partition: pp, Key: key[:]})
+	var callOptions []grpc.CallOption
+	// Avoid the generic codec's intermediate materialization of fragmented
+	// large Get responses. The codec preserves ownership and falls back to
+	// protobuf for all other messages. Keep an explicit opt-out for A/B tests.
+	if os.Getenv("KUASAR_STORE_EXACT_DECODE") != "0" {
+		callOptions = append(callOptions, grpc.ForceCodecV2(exactGetCodec{}))
+	}
+	stream, err := c.pickStub().Get(ctx, &pb.GetRequest{Partition: pp, Key: key[:]}, callOptions...)
 	if err != nil {
 		return false, nil, fmt.Errorf("store: Get open: %w", classifyGetError(err))
 	}
 
-	var buf bytes.Buffer
+	// gRPC unmarshals each response into independently owned bytes. Retain
+	// the first frame instead of copying every small chunk into a second buffer.
+	// Do not publish it until EOF confirms the complete stream.
+	var data []byte
 	for {
 		msg, err := stream.Recv()
 		if err == io.EOF {
@@ -189,9 +199,13 @@ func (c *Client) Get(ctx context.Context, partition store.Partition, key store.C
 			}
 			return false, nil, fmt.Errorf("store: Get recv: %w", classifyGetError(err))
 		}
-		buf.Write(msg.GetData())
+		if data == nil {
+			data = msg.GetData()
+		} else {
+			data = append(data, msg.GetData()...)
+		}
 	}
-	return true, buf.Bytes(), nil
+	return true, data, nil
 }
 
 // Only the read protocol's definite request/closed-client failures are final.

@@ -154,7 +154,20 @@ func readBufferedFile(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("object is not a regular file (mode %s)", info.Mode())
 	}
-	return io.ReadAll(f)
+	// Objects are immutable after publication. Size the read once instead of
+	// growing io.ReadAll through multiple buffers/syscalls for every chunk.
+	if info.Size() < 0 || uint64(info.Size()) > uint64(int(^uint(0)>>1)) {
+		return nil, fmt.Errorf("invalid object size %d", info.Size())
+	}
+	data := make([]byte, int(info.Size()))
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
+		return nil, fmt.Errorf("object changed during read: extra=%d err=%v", n, err)
+	}
+	return data, nil
 }
 
 // Exists checks one final path. Only NotExist is a miss; symlinks,
