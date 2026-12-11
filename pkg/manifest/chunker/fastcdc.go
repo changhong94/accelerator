@@ -141,7 +141,14 @@ func deriveMasks(minSize, avgSize, maxSize uint32) cdcMasks {
 func chunkCDC(r io.Reader, minSize, avgSize, maxSize uint32, cb Callback) error {
 	masks := deriveMasks(minSize, avgSize, maxSize)
 	// buf holds buffered input data; pending[0:pendingN] is the unconsumed portion.
-	buf := make([]byte, readBufSize+int(maxSize))
+	bufferSize := int64(readBufSize) + int64(maxSize)
+	// A hole-bounded sparse segment can be only a page long. Avoid clearing
+	// a multi-MiB buffer for every such segment. One extra byte preserves
+	// EOF detection; chunk boundaries still depend solely on the input.
+	if limited, ok := r.(*io.LimitedReader); ok && limited.N >= 0 && limited.N < bufferSize {
+		bufferSize = limited.N + 1
+	}
+	buf := make([]byte, int(bufferSize))
 	pendingN := 0
 	fileOffset := uint64(0)
 	eof := false
@@ -151,7 +158,7 @@ func chunkCDC(r io.Reader, minSize, avgSize, maxSize uint32, cb Callback) error 
 		if !eof && pendingN < int(maxSize) {
 			// Reader fragmentation is not a content boundary. Accumulate enough
 			// bytes to evaluate the entire CDC window, unless the source ends.
-			n, err := io.ReadAtLeast(r, buf[pendingN:], int(maxSize)-pendingN)
+			n, err := io.ReadAtLeast(r, buf[pendingN:], min(int(maxSize)-pendingN, len(buf)-pendingN))
 			if err != nil {
 				if err == io.EOF || err == io.ErrUnexpectedEOF {
 					eof = true

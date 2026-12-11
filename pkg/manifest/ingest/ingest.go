@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/chunker"
@@ -327,7 +328,11 @@ func (i *ingester) Ingest(ctx context.Context, src sparse.Source, opt IngestOpti
 		}
 
 		segOffset := segStart
-		err = i.chunker.Chunk(&segReader{ctx: wctx, src: src, cur: segStart, end: cursor}, func(cr chunker.ChunkResult) error {
+		segment := io.Reader(&segReader{ctx: wctx, src: src, cur: segStart, end: cursor})
+		if cursor-segStart <= math.MaxInt64 {
+			segment = io.LimitReader(segment, int64(cursor-segStart))
+		}
+		err = i.chunker.Chunk(segment, func(cr chunker.ChunkResult) error {
 			if wctx.Err() != nil {
 				return wctx.Err() // a worker failed; stop chunking
 			}
