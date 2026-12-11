@@ -30,6 +30,10 @@ service Store {
     // or more data messages form the full object in order.
     rpc Get(GetRequest) returns (stream GetResponse);
 
+    // One ordered stream for a bounded list of chunk objects. Each object is
+    // explicitly terminated; clients must also observe successful stream EOF.
+    rpc GetMany(GetManyRequest) returns (stream GetManyResponse);
+
     // Put streams an object from the caller. The first message MUST
     // be a PutHeader carrying partition + client-computed key,
     // generation, and optional payload size.
@@ -73,6 +77,18 @@ message GetResponse {
     // concatenate in order to form the full object. The client
     // buffers these before returning a materialized store.Blob.
     bytes data = 1;
+}
+
+message GetManyRequest {
+    Partition partition = 1;
+    repeated bytes keys = 2; // Ordered 32-byte content hashes.
+    repeated uint32 max_object_bytes = 3; // Checked encoded-size bounds, one per key.
+}
+
+message GetManyResponse {
+    uint32 index = 1; // Index in the request; responses are strictly ordered.
+    bytes data = 2;
+    bool object_end = 3;
 }
 
 message PutRequest {

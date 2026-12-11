@@ -1,9 +1,10 @@
 // Package fs implements the filesystem store data plane.
 //
-// Object layout:
+// Default object layout (roots without .object-layout):
 //
 //	{root}/{partition}/{generation}/{hex[:2]}/{hex[2:4]}/{hex}
 //
+// Offline-prepared roots marked prefix-1-v1 omit the second prefix directory.
 // OpenPut writes that final path directly with create-exclusive semantics.
 // There is no upload staging directory and Commit never renames an object.
 package fs
@@ -59,9 +60,10 @@ type fileOps struct {
 // per Store (never global) so concurrency tests can force narrow pathname
 // races without serialising production operations.
 type Store struct {
-	root     string
-	directIO bool
-	ops      fileOps
+	root          string
+	shallowLayout bool
+	directIO      bool
+	ops           fileOps
 
 	beforeMismatchRemove func(string)
 	beforeExclusiveOpen  func(string)
@@ -80,9 +82,14 @@ func New(cfg Config) (*Store, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("fs: root %s is not a directory", cfg.Root)
 	}
+	shallow, err := readObjectLayout(cfg.Root)
+	if err != nil {
+		return nil, err
+	}
 	return &Store{
-		root:     cfg.Root,
-		directIO: cfg.DirectIO,
+		shallowLayout: shallow,
+		root:          cfg.Root,
+		directIO:      cfg.DirectIO,
 		ops: fileOps{
 			lstat:    os.Lstat,
 			remove:   os.Remove,
@@ -142,6 +149,9 @@ func (s *Store) Get(ctx context.Context, generation store.Generation, partition 
 }
 
 func readBufferedFile(path string) ([]byte, error) {
+	if traceBufferedReads {
+		return readBufferedFileTraced(path)
+	}
 	f, err := openReadNoFollow(path)
 	if err != nil {
 		return nil, err
@@ -470,5 +480,8 @@ func syncDirectory(path string) error {
 
 func (s *Store) objectPath(partition store.Partition, generation store.Generation, key store.ContentKey) string {
 	hexKey := hex.EncodeToString(key[:])
+	if s.shallowLayout {
+		return filepath.Join(s.root, string(partition), string(generation), hexKey[:2], hexKey)
+	}
 	return filepath.Join(s.root, string(partition), string(generation), hexKey[:2], hexKey[2:4], hexKey)
 }

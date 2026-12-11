@@ -408,3 +408,20 @@ func nextHoleStart(holes []Extent, offset, limEnd uint64) uint64 {
 	}
 	return limEnd
 }
+
+// RunBatchReader optionally gathers the exact selected runs in order into dst.
+// false means unsupported and must leave dst untouched. true with an error is
+// terminal: callers must not retry via an unauthenticated or alternate path.
+// This is a per-call IO optimization, not permission to expand runs or prefetch.
+type RunBatchReader interface {
+	ReadRunBatch(context.Context, []byte, []Run) (bool, error)
+}
+
+// RunSequenceReader consumes the exact preselected runs in order without
+// materializing their combined payload. emit borrows authenticated bytes only
+// for the callback. false guarantees emit has not been called. Any error after
+// accepting the sequence is terminal; consumers must not publish a successful
+// restore before this method completes. It does not expand the requested set.
+type RunSequenceReader interface {
+	ReadRunSequence(context.Context, []Run, func([]byte) error) (bool, error)
+}
