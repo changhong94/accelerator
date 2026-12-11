@@ -79,12 +79,27 @@ func readLogical(ctx context.Context, src io.ReaderAt, total, offset, size uint6
 // names is the exact ordered entry set; limits are application-supplied bounds.
 // Bodies share only the bounded tail allocation and contain no payload data.
 func ReadCanonical(ctx context.Context, src io.ReaderAt, size uint64, names []string, limits map[string]int) (uint64, map[string][]byte, error) {
+	return ReadCanonicalLayouts(ctx, src, size, [][]string{names}, limits)
+}
+
+// ReadCanonicalLayouts accepts an exact allowed layout, selected by entry
+// count and first name. Each layout must have a distinct (count, first name).
+// The footer and bounded tail are read once; the ordinary complete canonical
+// validation below still checks every name, field, boundary and CRC. Selection
+// does not confer authority on unvalidated directory contents.
+func ReadCanonicalLayouts(ctx context.Context, src io.ReaderAt, size uint64, layouts [][]string, limits map[string]int) (uint64, map[string][]byte, error) {
 	footer, err := ReadFooter(ctx, src, size)
 	if err != nil {
 		return 0, nil, err
 	}
-	if footer.Count != len(names) {
-		return 0, nil, fmt.Errorf("tailzip: %d entries, want %d", footer.Count, len(names))
+	eligible := false
+	for _, layout := range layouts {
+		if len(layout) == footer.Count {
+			eligible = true
+		}
+	}
+	if !eligible {
+		return 0, nil, fmt.Errorf("tailzip: %d entries not in allowed layouts", footer.Count)
 	}
 	if size-footer.Base > defaultLimit {
 		return 0, nil, errors.New("tailzip: canonical tail exceeds limit")
@@ -94,6 +109,36 @@ func ReadCanonical(ctx context.Context, src io.ReaderAt, size uint64, names []st
 		return 0, nil, err
 	}
 	central := footer.CentralStart - footer.Base
+	firstName := ""
+	if footer.Count > 0 {
+		if central > uint64(len(raw)) || uint64(len(raw))-central < 46 {
+			return 0, nil, io.ErrUnexpectedEOF
+		}
+		nameSize := uint64(binary.LittleEndian.Uint16(raw[central+28:]))
+		if nameSize > uint64(len(raw))-central-46 {
+			return 0, nil, io.ErrUnexpectedEOF
+		}
+		firstName = string(raw[central+46 : central+46+nameSize])
+	}
+	var names []string
+	selected := false
+	for _, layout := range layouts {
+		if len(layout) != footer.Count {
+			continue
+		}
+		// If no first name matches, keep a candidate only to report the strict
+		// unknown/duplicate/order error below; such a layout cannot be accepted.
+		if names == nil {
+			names = layout
+		}
+		if footer.Count == 0 || layout[0] == firstName {
+			if selected {
+				return 0, nil, errors.New("tailzip: ambiguous allowed layout")
+			}
+			names = layout
+			selected = true
+		}
+	}
 	pos := central
 	local := uint64(0)
 	bodies := make(map[string][]byte, len(names))

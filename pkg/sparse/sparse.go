@@ -408,3 +408,11 @@ func nextHoleStart(holes []Extent, offset, limEnd uint64) uint64 {
 	}
 	return limEnd
 }
+
+// RunBatchReader optionally gathers the exact selected runs in order into dst.
+// false means unsupported and must leave dst untouched. true with an error is
+// terminal: callers must not retry via an unauthenticated or alternate path.
+// This is a per-call IO optimization, not permission to expand runs or prefetch.
+type RunBatchReader interface {
+	ReadRunBatch(context.Context, []byte, []Run) (bool, error)
+}
